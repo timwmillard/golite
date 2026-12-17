@@ -8,6 +8,7 @@ import (
 	"io"
 	"os/exec"
 	"strings"
+	"sync"
 )
 
 // Listen runs `stripe listen` from the Stripe CLI in the background,
@@ -28,7 +29,9 @@ func (h *Hook) Listen(ctx context.Context, apiKey, forwardTo string) (stop func(
 		return nil, errors.New("stripehook: stripe CLI not found on PATH")
 	}
 
-	args := []string{"listen", "--forward-to", forwardTo}
+	// Since CLI v1.56 an event filter is required; --all-snapshot is the old
+	// default (every v1 event).
+	args := []string{"listen", "--all-snapshot", "--forward-to", forwardTo}
 	if apiKey != "" {
 		args = append([]string{"--api-key", apiKey}, args...)
 	}
@@ -47,8 +50,9 @@ func (h *Hook) Listen(ctx context.Context, apiKey, forwardTo string) (stop func(
 	}
 	h.log.Info("stripehook: stripe listen started", "forward_to", forwardTo, "pid", cmd.Process.Pid)
 
-	go h.logCLI(stdout)
-	go h.logCLI(stderr)
+	var last lastLine
+	go h.logCLI(stdout, &last)
+	go h.logCLI(stderr, &last)
 
 	done := make(chan struct{})
 	go func() {
@@ -57,7 +61,7 @@ func (h *Hook) Listen(ctx context.Context, apiKey, forwardTo string) (stop func(
 		switch {
 		case ctx.Err() != nil:
 		case err != nil:
-			h.log.Error("stripehook: stripe listen exited", "err", err)
+			h.log.Error("stripehook: stripe listen exited", "err", err, "output", last.get())
 		default:
 			h.log.Info("stripehook: stripe listen stopped")
 		}
@@ -71,13 +75,14 @@ func (h *Hook) Listen(ctx context.Context, apiKey, forwardTo string) (stop func(
 
 // logCLI logs the CLI's output, passing on the signing secret when it
 // appears.
-func (h *Hook) logCLI(r io.Reader) {
+func (h *Hook) logCLI(r io.Reader, last *lastLine) {
 	scanner := bufio.NewScanner(r)
 	for scanner.Scan() {
 		line := stripANSI(scanner.Text())
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
+		last.set(line)
 		if secret := webhookSecret(line); secret != "" {
 			h.SetSecret(secret)
 		}
@@ -91,6 +96,17 @@ func (h *Hook) logCLI(r io.Reader) {
 		h.log.Debug("stripehook: reading stripe listen output", "err", err)
 	}
 }
+
+// lastLine holds the CLI's most recent output line, so an early exit can
+// say why.
+type lastLine struct {
+	mu   sync.Mutex
+	line string
+}
+
+func (l *lastLine) set(s string) { l.mu.Lock(); l.line = s; l.mu.Unlock() }
+
+func (l *lastLine) get() string { l.mu.Lock(); defer l.mu.Unlock(); return l.line }
 
 // webhookSecret returns the "whsec_..." token in the CLI's startup banner
 // ("Ready! ... Your webhook signing secret is whsec_xxx (^C to quit)"), or
